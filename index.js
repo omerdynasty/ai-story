@@ -64,6 +64,15 @@ function securityHeaders(req, res, next) {
     next();
 }
 
+const QUOTA_RESPONSE_HEADERS = [
+    'X-Story-Quota-Limit',
+    'X-Story-Quota-Remaining',
+    'X-Story-Quota-Reset',
+    'X-Chat-Quota-Limit',
+    'X-Chat-Quota-Remaining',
+    'X-Chat-Quota-Reset',
+];
+
 app.use(securityHeaders);
 app.use(cors({
     origin(origin, callback) {
@@ -74,29 +83,32 @@ app.use(cors({
         return callback(error);
     },
     methods: ['POST', 'HEAD', 'OPTIONS'],
-    allowedHeaders: ['Content-Type'],
+    allowedHeaders: ['Content-Type', 'X-Client-Id'],
+    exposedHeaders: QUOTA_RESPONSE_HEADERS,
     maxAge: 600,
     optionsSuccessStatus: 204,
 }));
 app.use(express.json({ limit: '32kb', strict: true }));
 
-function rejectUnlessAllowedOrigin(req, res, next) {
-    if (!isAllowedOrigin(req.get('origin'))) {
-        res.status(403).json({ error: 'Bu kaynaktan gelen istekler kabul edilmiyor.' });
-        return;
-    }
-    next();
-}
-app.locals.rejectUnlessAllowedOrigin = rejectUnlessAllowedOrigin;
-
+// Short burst protection per IP. Sliding hourly per-browser quotas are enforced separately.
 const limiter = rateLimit({
     windowMs: 10 * 60 * 1000,
-    max: parseInteger(process.env.RATE_LIMIT_MAX, 10, 1, 100),
+    max: parseInteger(process.env.RATE_LIMIT_MAX, 30, 1, 500),
     standardHeaders: true,
     legacyHeaders: false,
     skip: (req) => req.method === 'OPTIONS' || req.method === 'HEAD',
-    message: {
-        error: 'Çok fazla istek gönderildi. Lütfen 10 dakika sonra tekrar deneyin.',
+    handler: (req, res, next, options) => {
+        const resetTime = req.rateLimit?.resetTime;
+        const resetMs = resetTime instanceof Date ? resetTime.getTime() : Number(resetTime);
+        const retryAfterSeconds = Number.isFinite(resetMs) && resetMs > Date.now()
+            ? Math.max(1, Math.ceil((resetMs - Date.now()) / 1000))
+            : 600;
+        res.set('Retry-After', String(retryAfterSeconds));
+        res.status(options.statusCode).json({
+            error: 'Çok fazla istek gönderildi. Lütfen biraz sonra tekrar deneyin.',
+            code: 'RATE_LIMITED',
+            retryAfterSeconds,
+        });
     },
 });
 
@@ -122,6 +134,104 @@ function limitConcurrency(req, res, next) {
     res.once('close', release);
     return next();
 }
+
+const QUOTA_WINDOW_MS = parseInteger(process.env.QUOTA_WINDOW_MS, 60 * 60 * 1000, 60 * 1000, 24 * 60 * 60 * 1000);
+const STORY_HOURLY_LIMIT = parseInteger(process.env.STORY_HOURLY_LIMIT, 3, 1, 1000);
+const CHAT_HOURLY_LIMIT = parseInteger(process.env.CHAT_HOURLY_LIMIT, 10, 1, 10000);
+const CLIENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const quotaStore = new Map();
+
+function getClientKey(req) {
+    const clientId = req.get('x-client-id');
+    if (typeof clientId === 'string' && CLIENT_ID_PATTERN.test(clientId)) {
+        return `client:${clientId.toLowerCase()}`;
+    }
+    // Older clients or non-browser callers fall back to the IP bucket.
+    return `ip:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+}
+
+function reserveQuota(clientKey, feature, limit) {
+    const now = Date.now();
+    const cutoff = now - QUOTA_WINDOW_MS;
+    let buckets = quotaStore.get(clientKey);
+    if (!buckets) {
+        buckets = { story: [], chat: [] };
+        quotaStore.set(clientKey, buckets);
+    }
+
+    const timestamps = buckets[feature];
+    while (timestamps.length > 0 && timestamps[0] <= cutoff) timestamps.shift();
+
+    if (timestamps.length >= limit) {
+        const resetAt = timestamps[0] + QUOTA_WINDOW_MS;
+        return {
+            allowed: false,
+            limit,
+            remaining: 0,
+            resetAt,
+            retryAfterSeconds: Math.max(1, Math.ceil((resetAt - now) / 1000)),
+            reservation: null,
+        };
+    }
+
+    timestamps.push(now);
+    const resetAt = timestamps[0] + QUOTA_WINDOW_MS;
+    return {
+        allowed: true,
+        limit,
+        remaining: limit - timestamps.length,
+        resetAt,
+        retryAfterSeconds: Math.max(1, Math.ceil((resetAt - now) / 1000)),
+        reservation: now,
+    };
+}
+
+function refundQuota(clientKey, feature, reservation) {
+    const buckets = quotaStore.get(clientKey);
+    if (!buckets) return;
+    const timestamps = buckets[feature];
+    const index = timestamps.lastIndexOf(reservation);
+    if (index !== -1) timestamps.splice(index, 1);
+    if (buckets.story.length === 0 && buckets.chat.length === 0) {
+        quotaStore.delete(clientKey);
+    }
+}
+
+function quotaHeaders(feature, quota) {
+    const prefix = feature === 'story' ? 'X-Story-Quota' : 'X-Chat-Quota';
+    return {
+        [`${prefix}-Limit`]: String(quota.limit),
+        [`${prefix}-Remaining`]: String(quota.remaining),
+        [`${prefix}-Reset`]: String(Math.ceil(quota.resetAt / 1000)),
+    };
+}
+
+function rejectQuota(res, feature, quota) {
+    res.set(quotaHeaders(feature, quota));
+    res.set('Retry-After', String(quota.retryAfterSeconds));
+    const isStory = feature === 'story';
+    return res.status(429).json({
+        error: isStory
+            ? 'Saatlik hikaye hakkınız doldu. Lütfen daha sonra tekrar deneyin.'
+            : 'Saatlik mesaj hakkınız doldu. Lütfen daha sonra tekrar deneyin.',
+        code: isStory ? 'STORY_QUOTA_EXCEEDED' : 'CHAT_QUOTA_EXCEEDED',
+        retryAfterSeconds: quota.retryAfterSeconds,
+    });
+}
+
+// Periodically drop clients whose quota window has fully expired.
+const quotaCleanupTimer = setInterval(() => {
+    const cutoff = Date.now() - QUOTA_WINDOW_MS;
+    for (const [clientKey, buckets] of quotaStore) {
+        for (const feature of ['story', 'chat']) {
+            buckets[feature] = buckets[feature].filter((timestamp) => timestamp > cutoff);
+        }
+        if (buckets.story.length === 0 && buckets.chat.length === 0) {
+            quotaStore.delete(clientKey);
+        }
+    }
+}, Math.min(QUOTA_WINDOW_MS, 10 * 60 * 1000));
+quotaCleanupTimer.unref();
 
 const apiKeys = [
     process.env.GEMINI_API_KEY,
@@ -297,6 +407,10 @@ app.post('/generate-story', requireAllowedOrigin, requireJson, limitConcurrency,
         return res.status(400).json({ error: `Geçersiz istek: "sentence" alanı 1-${MAX_STORY_CHARS} karakterlik bir metin olmalıdır.` });
     }
 
+    const clientKey = getClientKey(req);
+    const quota = reserveQuota(clientKey, 'story', STORY_HOURLY_LIMIT);
+    if (!quota.allowed) return rejectQuota(res, 'story', quota);
+
     try {
         const story = await executeWithRetry('generate-story', async (genAI) => {
             const model = buildModel(genAI, STORY_INSTRUCTIONS);
@@ -316,8 +430,10 @@ app.post('/generate-story', requireAllowedOrigin, requireJson, limitConcurrency,
             return responseText.trim();
         });
 
+        res.set(quotaHeaders('story', quota));
         return res.json({ story });
     } catch (error) {
+        refundQuota(clientKey, 'story', quota.reservation);
         if (error?.code === 'AI_NOT_CONFIGURED') {
             return res.status(503).json({ error: 'AI servisi şu anda yapılandırılmamış.' });
         }
@@ -342,6 +458,10 @@ app.post('/ai-agent', requireAllowedOrigin, requireJson, limitConcurrency, async
         parts: [{ text: message.parts }],
     }));
 
+    const clientKey = getClientKey(req);
+    const quota = reserveQuota(clientKey, 'chat', CHAT_HOURLY_LIMIT);
+    if (!quota.allowed) return rejectQuota(res, 'chat', quota);
+
     try {
         const response = await executeWithRetry('ai-agent', async (genAI) => {
             const model = buildModel(genAI, CHAT_INSTRUCTIONS);
@@ -362,8 +482,10 @@ app.post('/ai-agent', requireAllowedOrigin, requireJson, limitConcurrency, async
             return responseText.trim();
         });
 
+        res.set(quotaHeaders('chat', quota));
         return res.json({ response });
     } catch (error) {
+        refundQuota(clientKey, 'chat', quota.reservation);
         if (error?.code === 'AI_NOT_CONFIGURED') {
             return res.status(503).json({ error: 'AI servisi şu anda yapılandırılmamış.' });
         }
