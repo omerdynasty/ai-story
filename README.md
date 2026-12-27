@@ -1,6 +1,6 @@
 # perspectives AI API — sertleştirilmiş Express sürümü
 
-Bu klasör, `api.omerdynasty.org` üzerinde çalışan ayrı AI API deposuna aktarılmak üzere hazırlanmış sertleştirilmiş `index.js` örneğidir. Site derlemesine (`dist/`) ve FTP yüklemesine dahil edilmez.
+Bu klasör, `omerdynasty/ai-story` deposundaki ayrı AI API'nin sertleştirilmiş `index.js` sürümüdür. Site derlemesine (`dist/`) ve FTP yüklemesine dahil edilmez. Canlı Render servisi `ai-story-sy5o.onrender.com`; özel alan adı `api.omerdynasty.org` için DNS kaydı bulunmadığından site önce onu dener, hata durumunda Render servisine geçer.
 
 ## Uygulanan güvenlik ve sağlamlaştırma değişiklikleri
 
