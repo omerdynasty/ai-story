@@ -1,161 +1,60 @@
-# AI Story and Language Agent
+# perspectives AI API — sertleştirilmiş Express sürümü
 
-An Express.js backend integrating Google's Gemini API for school-friendly story generation and conversational language tutoring. The service includes automatic API key failover rotation, strict origin/CORS validation, rate limiting, and request payload safeguards.
+Bu klasör, `api.omerdynasty.org` üzerinde çalışan ayrı AI API deposuna aktarılmak üzere hazırlanmış sertleştirilmiş `index.js` örneğidir. Site derlemesine (`dist/`) ve FTP yüklemesine dahil edilmez.
 
-## Features
+## Uygulanan güvenlik ve sağlamlaştırma değişiklikleri
 
-* **Story Generation**: Generates positive, school-appropriate stories (200–400 words) using system-level instruction constraints.
-* **AI Language Agent**: A2-level conversational English tutor offering corrections and multilingual translation support without conversation history duplication.
-* **Smart API Key Rotation (Failover)**: Rotates across multiple backup Gemini API keys on failures/rate limits and persists the active key index across requests.
-* **Rate Limiting & DoS Protection**: Enforces an IP-based window rate limit (10 requests / 10 minutes) and restricts JSON payload size to 50 KB.
-* **Origin-Controlled CORS**: Dynamic validation against a single authorized domain defined via environment variables.
-* **Execution Telemetry**: Logs per-request duration (ms), active API key index, and model token usage metadata.
+- **Origin ve CORS:** `origin` ortam değişkeni virgülle ayrılmış liste olarak okunur; `https://perspectives.com.tr` için `www` karşılığı da eklenir. `POST` istekleri izin verilen `Origin` başlığı olmadan reddedilir (403). İzin verilmeyen preflight istekleri de 403 döner.
+- **İstek doğrulama:** Yalnızca `application/json` kabul edilir (415). JSON gövde sınırı 32 KB; fazlası 413 döner. Bozuk JSON 400 döner.
+- **Hikâye girdisi:** `sentence` metin olmalı, kontrol karakterleri temizlenir, 1–1000 karakter aralığındadır.
+- **Sohbet girdisi:** `messages` 1–12 mesaj; her mesaj `role: user|assistant`, `parts` düz metin, en fazla 2000 karakter; toplam en fazla 12000 karakter; son mesaj `user` olmalıdır.
+- **Kötüye kullanım sınırları:** Mevcut IP başına 10 istek / 10 dakika hız sınırı korunur (`RATE_LIMIT_MAX`), buna ek olarak eşzamanlı AI isteği sınırı (`MAX_CONCURRENT_REQUESTS`, varsayılan 6) ve toplam süre aşımı (`AI_TIMEOUT_MS`, varsayılan 45 sn) vardır. Aşımda 503/504 ve `Retry-After` döner.
+- **Gizlilik:** Kullanıcı istemleri ve model yanıtları artık loglanmaz; yalnızca karakter/mesaj sayısı, token sayısı ve anahtar indeksi loglanır. API anahtarları loglanmaz.
+- **API anahtarı rotasyonu:** Her istek tüm anahtarları en fazla bir kez dener; toplam süre bütçesi dolunca durur. 401/403/408/429, kota/anahtar hataları ve 5xx hatalarında sonraki anahtara geçer; doğrulama hatalarında gereksiz rotasyon yapmaz.
+- **Model güvenliği:** Okul ortamı için güvenlik filtreleri (`BLOCK_MEDIUM_AND_ABOVE`) ve varsayılan 2048 çıktı tokeni sınırı eklenir. Sistem talimatları korunur.
+- **HTTP sağlığı:** `x-powered-by` kapatılır; API yanıtlarına `Cache-Control: no-store`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` eklenir. Bilinmeyen yollar JSON 404, beklenmeyen hatalar JSON 500 döner; yığın izi sızmaz.
+- **Toparlanma:** `SIGTERM`/`SIGINT` sinyallerinde sunucu düzgün kapatılır.
 
-## Requirements
+> Not: CORS ve `Origin` kontrolü tarayıcı dışı istemcileri engellemez; asıl koruma hız sınırı, gövde doğrulaması ve eşzamanlılık sınırıdır. Gerekirse ileride imzalı oturum/Cloudflare Turnstile gibi bir katman eklenebilir.
 
-* **Node.js**: v18.0.0 or higher
-* **Google Gemini API Key(s)**
+## Ortam değişkenleri
 
-## Installation
+Zorunlu:
 
-1. **Clone the repository**:
-```bash
-git clone <repository-url>
-cd <project-folder>
+- `origin` — izin verilen site origin'i; virgülle birden fazla değer yazılabilir. Örn. `https://perspectives.com.tr`
+- `GEMINI_API_KEY` ve isteğe bağlı `GEMINI_API_KEY_BACKUP1..5`
 
-```
+İsteğe bağlı:
 
+- `PORT` (varsayılan 3000)
+- `TRUST_PROXY_HOPS` (varsayılan 1; Render gibi tek proxy arkasında 1 bırakın)
+- `RATE_LIMIT_MAX` (varsayılan 10 / 10 dk)
+- `MAX_CONCURRENT_REQUESTS` (varsayılan 6)
+- `AI_TIMEOUT_MS` (varsayılan 45000)
+- `MAX_OUTPUT_TOKENS` (varsayılan 2048, en fazla 8192)
+- `GEMINI_MODEL` (varsayılan `gemini-flash-lite-latest`)
 
-2. **Install dependencies**:
-```bash
-npm install
+`.env` dosyasını repoya eklemeyin; Render ortam değişkenlerini kullanın. `.env.example` yalnızca örnek değerler içerir.
 
-```
+## Bu depoya aktarma
 
+1. Ayrı AI API deposunda yalnızca `index.js` dosyasını bu sürümle değiştirin (mevcut `package.json` bağımlılıkları yeterlidir; yeni paket gerekmez).
+2. `origin` değişkeninin canlı sitedeki alan adıyla aynı olduğundan emin olun.
+3. Render/benzeri ortamda yeniden deploy edin.
+4. Doğrulama:
+   - `OPTIONS /ai-agent` + `Origin: https://perspectives.com.tr` → `204` ve `Access-Control-Allow-Origin` başlığı
+   - `POST /ai-agent` + izinli origin + geçerli gövde → `200`
+   - `POST` originsiz → `403`
+   - boş/geçersiz gövde → `400`; aşırı büyük gövde → `413`
+   - kısa sürede art arda istekler → `429`
+   - canlı sitedeki AI araçlarında hikâye üretme ve sohbet akışı
 
-3. **Set up environment variables**:
-Create a `.env` file in the root directory:
-```env
-PORT=3000
-origin=http://localhost:5173
+## Yerel doğrulama
 
-GEMINI_API_KEY=your_primary_api_key
-GEMINI_API_KEY_BACKUP1=your_backup_api_key_1
-GEMINI_API_KEY_BACKUP2=your_backup_api_key_2
-GEMINI_API_KEY_BACKUP3=your_backup_api_key_3
-GEMINI_API_KEY_BACKUP4=your_backup_api_key_4
-GEMINI_API_KEY_BACKUP5=your_backup_api_key_5
+Bu sertleştirilmiş sürüm, gerçek Gemini çağrısı yapılmadan sahte SDK ile test edildi:
 
-```
-
-
-4. **Start the server**:
-```bash
-npm start
-
-```
-
-
-
-## API Endpoints
-
-### 1. Story Generation
-
-* **Route**: `POST /generate-story`
-* **Headers**: `Content-Type: application/json`
-* **Body Rules**: `sentence` must be a non-empty string under 1,000 characters.
-
-**Request Body:**
-
-```json
-{
-  "sentence": "A curious cat discovers an old library in the forest."
-}
-
-```
-
-**Success Response (200 OK):**
-
-```json
-{
-  "story": "Once upon a time in a quiet green forest, a little cat named Oliver found an old wooden door..."
-}
-
-```
-
----
-
-### 2. AI Language Agent
-
-* **Route**: `POST /ai-agent`
-* **Headers**: `Content-Type: application/json`
-* **Body Rules**: `messages` must be a non-empty array of turn objects.
-
-**Request Body:**
-
-```json
-{
-  "messages": [
-    {
-      "role": "user",
-      "parts": "Hello! Can you help me practice my English?"
-    },
-    {
-      "role": "assistant",
-      "parts": "Hello! Yes, I can help you. What did you do today?"
-    },
-    {
-      "role": "user",
-      "parts": "I go to library and readed a book."
-    }
-  ]
-}
-
-```
-
-**Success Response (200 OK):**
-
-```json
-{
-  "response": "Good job! Just a small correction: say \"I went to the library and read a book.\" What kind of book was it?"
-}
-
-```
-
----
-
-### 3. Health & Availability Checks
-
-* `HEAD /generate-story` -> Returns `200 OK`
-* `HEAD /ai-agent` -> Returns `200 OK`
-
----
-
-### Error Responses
-
-| Status Code | Reason | Example Response |
-| --- | --- | --- |
-| `400 Bad Request` | Missing/invalid body fields | `{"error": "Geçersiz istek: \"sentence\" alanı dolu bir metin olmalıdır."}` |
-| `403 Forbidden` | Origin does not match `.env` | `{"error": "Erişim engellendi: Geçersiz Origin"}` |
-| `429 Too Many Requests` | Exceeded rate limit (>10 req / 10 min) | `{"error": "Çok fazla istek gönderildi. Lütfen 10 dakika sonra tekrar deneyin."}` |
-| `500 Internal Server Error` | All API keys failed or execution error | `{"error": "Hikaye oluşturulamadı."}` |
-
-## Configuration
-
-* **Model**: Defaults to `gemini-flash-lite-latest`.
-* **Generation Parameters**:
-```js
-const generationConfig = {
-    temperature: 1,
-    topP: 0.95,
-    topK: 40,
-    maxOutputTokens: 8192,
-};
-
-```
-
-
-
-## License
-
-This project is licensed under the [GPL v3](LICENSE).
+- CORS/preflight ve origin zorunluluğu
+- JSON/şema/uzunluk/gövde boyutu sınırları
+- Anahtar rotasyonu (429 → ikinci anahtar), 5xx eşlemesi
+- Hız sınırı 429 yanıtı ve HEAD muafiyeti
+- İstem/anahtar loglanmaması
