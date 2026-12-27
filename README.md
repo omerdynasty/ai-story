@@ -5,7 +5,7 @@ Bu klasör, `omerdynasty/ai-story` deposundaki ayrı AI API'nin sertleştirilmi�
 ## Uygulanan güvenlik ve sağlamlaştırma değişiklikleri
 
 - **Origin ve CORS:** `origin` ortam değişkeni virgülle ayrılmış liste olarak okunur; `https://perspectives.com.tr` için `www` karşılığı da eklenir. `POST` istekleri izin verilen `Origin` başlığı olmadan reddedilir (403). İzin verilmeyen preflight istekleri de 403 döner.
-- **İstek doğrulama:** Yalnızca `application/json` kabul edilir (415). JSON gövde sınırı 32 KB; fazlası 413 döner. Bozuk JSON 400 döner.
+- **İstek doğrulama:** Yalnızca `application/json` kabul edilir (415). JSON gövde sınırı 32 KB; fazlası 413 döner. Bozuk JSON 400 döner. `HEAD /generate-story` ve `HEAD /ai-agent` ön ısıtma (warm-up) için 200 döner; hız sınırı ve kota tüketmez.
 - **Hikâye girdisi:** `sentence` metin olmalı, kontrol karakterleri temizlenir, 1–1000 karakter aralığındadır.
 - **Sohbet girdisi:** `messages` 1–12 mesaj; her mesaj `role: user|assistant`, `parts` düz metin, en fazla 2000 karakter; toplam en fazla 12000 karakter; son mesaj `user` olmalıdır.
 - **Kullanıcı kotaları:** Anonim tarayıcı kimliği (`X-Client-Id`, UUID) başına kayan 60 dakikalık pencerede **3 hikâye** ve **10 sohbet mesajı** hakkı vardır (`STORY_HOURLY_LIMIT`, `CHAT_HOURLY_LIMIT`). İstemci kimliği yoksa IP havuzu kullanılır. Kota aşımında `429`, `Retry-After` ve `X-Story-Quota-*` / `X-Chat-Quota-*` başlıkları döner; hata kodu `STORY_QUOTA_EXCEEDED` veya `CHAT_QUOTA_EXCEEDED` olur. Üst kaynak hatasında ayrılan hak iade edilir. Kota durumu süreç belleğinde tutulur; çoklu örnek veya kalıcı kota için Redis/Upstash'e taşınmalıdır.
